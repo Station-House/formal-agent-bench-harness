@@ -1,0 +1,9 @@
+name = "fabcheck"
+version = "0.1.0"
+defaultTargets = ["fabcheck"]
+
+# The grader's trusted checker. It reads compiled oleans only; it never elaborates submission
+# syntax. Lean core's `Lean` meta API only.
+[[lean_exe]]
+name = "fabcheck"
+root = "FabCheck"

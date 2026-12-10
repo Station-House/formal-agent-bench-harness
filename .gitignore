@@ -1,0 +1,6 @@
+.lake/
+_grade/
+__pycache__/
+*.olean
+*.ilean
+grader/checker/.build.lock
