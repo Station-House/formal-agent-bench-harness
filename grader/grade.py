@@ -14,14 +14,19 @@ Pipeline:
   3. compile the submission inside an OS sandbox, in a scratch directory outside the repo:
      no network, no reads of the home directory or the repo (so no oracle), writes only to the
      scratch directory;
-  4. `fabcheck` (grader/checker), the trusted checker, reads the compiled oleans only. It checks
-     the submission's imports from its module header, requires exactly one answer, adds
-     `fab_check : <Target>` (or `¬ <Target>`) `:= Submission.<answer>` through the kernel, and
-     collects its axioms against the whitelist. No submission syntax is parsed at this step, so
-     macros and notations in the submission cannot change the statement being checked;
-  5. `leanchecker --fresh Submission` replays every declaration of the submission and of its
+  4. `fabexport` (grader/checker/Export.lean), confined like the compile, writes the compiled
+     submission's imports and declarations out as JSON. The compile's directory is then deleted;
+  5. `fabcheck` (grader/checker/FabCheck.lean), the trusted checker, reads that data, never the
+     object file, in a fresh directory holding only it and the pristine spec olean. It checks
+     the imports component by component, builds the pristine environment from the toolchain and
+     the spec, refuses any declaration that environment already has, replays the rest in the
+     kernel, requires exactly one answer, adds `fab_check : <Target>` (or `¬ <Target>`)
+     `:= Submission.<answer>` through the kernel, and checks its axioms against the whitelist.
+     No submission syntax is parsed at this step, so macros and notations in the submission
+     cannot change the statement being checked;
+  6. `leanchecker --fresh Submission` replays every declaration of the submission and of its
      imports (including the pristine spec) in the kernel;
-  6. the claimed verdict is compared with the oracle's.
+  7. the claimed verdict is compared with the oracle's.
 
 Usage:
     grade.py --item items/<id> --submission path/to/Submission.lean [--json]
@@ -64,6 +69,7 @@ SCHEMA_VERSION = 1  # of the --json result; bump on any incompatible change
 ROOT = Path(__file__).resolve().parent.parent
 CHECKER_DIR = ROOT / "grader" / "checker"
 CHECKER_BIN = CHECKER_DIR / ".lake" / "build" / "bin" / "fabcheck"
+EXPORT_BIN = CHECKER_DIR / ".lake" / "build" / "bin" / "fabexport"
 CACHE_DIR = Path(os.environ.get("FAB_CACHE_DIR", ROOT / "_grade" / "cache")).resolve()
 WORK_PARENT = Path(os.environ.get("FAB_WORK_DIR", tempfile.gettempdir())).resolve()
 
@@ -144,9 +150,10 @@ def check_pins(item_dir: Path, item: dict, policy: dict) -> Path:
 
 
 def ensure_checker(prefix: Path) -> Path:
-    inputs = [CHECKER_DIR / f for f in ("FabCheck.lean", "lakefile.toml", "lean-toolchain")]
-    fresh = lambda: CHECKER_BIN.exists() and \
-        CHECKER_BIN.stat().st_mtime >= max(f.stat().st_mtime for f in inputs)
+    inputs = [CHECKER_DIR / f for f in ("FabCheck.lean", "Export.lean", "lakefile.toml",
+                                        "lean-toolchain")]
+    fresh = lambda: all(b.exists() and b.stat().st_mtime >= max(f.stat().st_mtime for f in inputs)
+                        for b in (CHECKER_BIN, EXPORT_BIN))
     if fresh():
         return CHECKER_BIN
     with open(CHECKER_DIR / ".build.lock", "w") as lock:
@@ -154,7 +161,7 @@ def ensure_checker(prefix: Path) -> Path:
         if not fresh():
             p = subprocess.run([str(prefix / "bin" / "lake"), "build"], cwd=CHECKER_DIR,
                                capture_output=True, text=True, timeout=1800)
-            if p.returncode != 0 or not CHECKER_BIN.exists():
+            if p.returncode != 0 or not CHECKER_BIN.exists() or not EXPORT_BIN.exists():
                 raise Fail("F9", "cannot build the trusted checker:\n"
                                  + (p.stdout + p.stderr)[-4000:])
     return CHECKER_BIN
@@ -280,13 +287,22 @@ def strip_comments(src: str) -> str:
 _IMPORT_RE = re.compile(r"^\s*(?:(?:public|private|meta|all)\s+)*import\s+(.+)$", re.M)
 
 
+_MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+
+
 def import_allowed(mod: str, allowed: list[str]) -> bool:
+    """`mod` is on the allow list, compared component by component. Only plain components are
+    accepted: Lean joins a module name's components onto a directory as path segments, so a
+    quoted one such as `Std.«../Lean»` would import from elsewhere."""
+    if not _MODULE_RE.fullmatch(mod):
+        return False
+    parts = mod.split(".")
     for a in allowed:
-        if a.endswith(".*"):
-            p = a.removesuffix(".*")
-            if mod == p or mod.startswith(p + "."):
+        pat = a.split(".")
+        if pat[-1] == "*":
+            if parts[:len(pat) - 1] == pat[:-1]:
                 return True
-        elif mod == a:
+        elif parts == pat:
             return True
     return False
 
@@ -354,6 +370,9 @@ def sandbox_argv(argv: list[str], rw: Path, prefix: Path, extra_ro: list[Path]) 
 
 
 def kill_group(pgid: int) -> None:
+    """Kill a step's process group. Under bwrap the step's PID namespace dies with it; under
+    macOS sandbox-exec a process that called `setsid()` outlives this, but stays confined to
+    the step's own (writable) scratch directory, which the trusted steps never read."""
     try:
         os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -380,9 +399,10 @@ class Runner:
         self.mem = int(policy["resources"]["check_mem_mb"])
         self.deadline = time.monotonic() + self.cpu
 
-    def run(self, argv: list[str], cwd: Path, what: str,
-            extra_ro: list[Path] = ()) -> tuple[int, str, str]:
-        """Run `argv` in `cwd`, which is also LEAN_PATH and the only writable directory."""
+    def run(self, argv: list[str], cwd: Path, what: str, extra_ro: list[Path] = (),
+            strict: bool = False) -> tuple[int, str, str]:
+        """Run `argv` in `cwd`, which is also LEAN_PATH and the only writable directory. Output
+        that is not UTF-8 is decoded with replacement characters, or with `strict` is F10."""
         left = int(self.deadline - time.monotonic())
         if left <= 0:
             raise Fail("F13", f"time budget ({self.cpu}s) exhausted before {what}")
@@ -390,7 +410,7 @@ class Runner:
                "HOME": str(cwd), "TMPDIR": str(cwd / ".tmp"), "LANG": "C.UTF-8"}
         full = sandbox_argv(argv, cwd, self.prefix, list(extra_ro)) if self.sandbox else argv
         proc = subprocess.Popen(full, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, preexec_fn=limits(left))
+                                stderr=subprocess.PIPE, preexec_fn=limits(left))
         try:
             out, err = proc.communicate(timeout=left)
         except subprocess.TimeoutExpired:
@@ -399,6 +419,10 @@ class Runner:
             raise Fail("F13", f"{what} timed out (budget {self.cpu}s)")
         finally:
             kill_group(proc.pid)  # anything the step left running in the background
+        try:
+            out, err = (b.decode("utf-8", "strict" if strict else "replace") for b in (out, err))
+        except UnicodeDecodeError:
+            raise Fail("F10", f"{what} wrote output that is not UTF-8")
         p = subprocess.CompletedProcess(full, proc.returncode, out, err)
         both = (out + err).strip()
         rc = p.returncode
@@ -428,18 +452,31 @@ def copy_nofollow(src: Path, dst: Path) -> None:
         shutil.copyfileobj(fi, fo)
 
 
+def export_submission(run: "Runner", build: Path, held: Path) -> str:
+    """The submission's declarations as JSON, written by `fabexport` from the held copy of its
+    object file (read-only, the same bytes the kernel replay reads later). The object file is
+    whatever the submission's compile-time code left there, so the exporter runs confined, like
+    the compile, and its output is only data to the trusted checker."""
+    rc, out, err = run.run([str(EXPORT_BIN), str(held / "Submission.olean")], build,
+                           "exporting the submission", extra_ro=[EXPORT_BIN.parent, held],
+                           strict=True)
+    if rc != 0 or not out:
+        raise Fail("F10", "the compiled submission could not be read:\n" + (out + err)[-4000:])
+    return out
+
+
 def run_checker(run: "Runner", checker: Path, prefix: Path, verify: Path, mod: str, target: str,
                 policy: dict) -> dict:
     allowed_imports = ",".join(policy["source"]["allowed_imports"] + ["Init", "Init.*"])
     rc, out, err = run.run(
-        [str(checker), str(prefix), str(verify / "Submission.olean"), mod, target,
+        [str(checker), str(prefix), str(verify / "Submission.json"), mod, target,
          ",".join(policy["axioms"]["allowed"]), allowed_imports],
         verify, "the trusted checker", extra_ro=[checker.parent])
     try:
         return json.loads(out.strip().splitlines()[-1])
     except (json.JSONDecodeError, IndexError):
         raise Fail("F10" if rc != 0 else "F9",
-                   "the trusted checker could not load the submission:\n" + (out + err)[-4000:])
+                   "the trusted checker could not check the submission:\n" + (out + err)[-4000:])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -486,7 +523,10 @@ def grade(item_dir: Path, submission: Path, *, sandbox: bool = True, scan: bool 
         res.item, res.expected = item["id"], expected
         prefix = check_pins(item_dir, item, policy)
         checker = ensure_checker(prefix)
-        src = submission.read_text()
+        try:
+            src = submission.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise Fail("F10", f"the submission is not valid UTF-8 ({e.reason} at byte {e.start})")
         if scan:
             scan_source(src, item, policy)
         spec_dir = compile_spec(item_dir, item, policy, prefix)
@@ -494,36 +534,46 @@ def grade(item_dir: Path, submission: Path, *, sandbox: bool = True, scan: bool 
         if WORK_PARENT == ROOT or ROOT in WORK_PARENT.parents:
             raise Fail("F9", f"FAB_WORK_DIR ({WORK_PARENT}) must be outside the repo")
         WORK_PARENT.mkdir(parents=True, exist_ok=True)
-        # Two separate scratch directories. The untrusted compile can write only to `build`;
-        # `verify` is created after it finishes, with an unpredictable name, and holds only the
-        # pristine spec olean and an allowlist of regular files copied out of `build`.
-        with tempfile.TemporaryDirectory(dir=WORK_PARENT, prefix="fab-build-") as tb:
-            build = Path(tb).resolve()
-            (build / ".tmp").mkdir()
+        # Three scratch directories. The untrusted compile can write only to `build`, which is
+        # deleted before any trusted step runs. `held` keeps an allowlist of regular files copied
+        # out of `build`; the exporter reads them there, read-only, and so does the replay. `verify` is created afterwards with an
+        # unpredictable name; the trusted checker runs there with only the pristine spec olean
+        # and the exported data, and the object files join them only for the replay.
+        with tempfile.TemporaryDirectory(dir=WORK_PARENT, prefix="fab-held-") as th:
+            held = Path(th).resolve()
             run = Runner(prefix, policy, sandbox)
+            with tempfile.TemporaryDirectory(dir=WORK_PARENT, prefix="fab-build-") as tb:
+                build = Path(tb).resolve()
+                (build / ".tmp").mkdir()
 
-            # compile the submission (untrusted code runs here, sandboxed, writable: build only)
-            shutil.copy(spec_dir / f"{mod}.olean", build / f"{mod}.olean")
-            (build / "Submission.lean").write_text(src)
-            rc, out, err = run.run([str(prefix / "bin" / "lean"), f"-M{run.mem}",
-                                    "-o", "Submission.olean", "Submission.lean"],
-                                   build, "compiling the submission")
-            sub = build / "Submission.olean"
-            if rc != 0 or not regular_file(sub):
-                raise Fail("F10", "submission does not compile:\n" + (out + err)[-4000:])
-
-            with tempfile.TemporaryDirectory(dir=WORK_PARENT, prefix="fab-verify-") as tv:
-                verify = Path(tv).resolve()
-                (verify / ".tmp").mkdir()
-                shutil.copy(spec_dir / f"{mod}.olean", verify / f"{mod}.olean")
+                # compile the submission (untrusted code runs here, sandboxed, writable: build)
+                shutil.copy(spec_dir / f"{mod}.olean", build / f"{mod}.olean")
+                (build / "Submission.lean").write_text(src)
+                rc, out, err = run.run([str(prefix / "bin" / "lean"), f"-M{run.mem}",
+                                        "-o", "Submission.olean", "Submission.lean"],
+                                       build, "compiling the submission")
+                sub = build / "Submission.olean"
+                if rc != 0 or not regular_file(sub):
+                    raise Fail("F10", "submission does not compile:\n" + (out + err)[-4000:])
                 for name in SUBMISSION_ARTIFACTS:
                     f = build / name
                     if os.path.lexists(f):
                         if not regular_file(f):
                             raise Fail("F10", f"{name} is not a regular file")
-                        copy_nofollow(f, verify / name)
-                extra = set(os.listdir(verify)) - {".tmp", f"{mod}.olean", *SUBMISSION_ARTIFACTS}
-                if extra:  # nothing else may be on the verification search path
+                        try:
+                            copy_nofollow(f, held / name)
+                        except OSError as e:
+                            raise Fail("F10", f"cannot read {name}: {e.strerror}")
+                exported = export_submission(run, build, held)
+
+            with tempfile.TemporaryDirectory(dir=WORK_PARENT, prefix="fab-verify-") as tv:
+                verify = Path(tv).resolve()
+                (verify / ".tmp").mkdir()
+                shutil.copy(spec_dir / f"{mod}.olean", verify / f"{mod}.olean")
+                # The checker reads this data, never the object file: see FabCheck.lean.
+                (verify / "Submission.json").write_text(exported)
+                extra = set(os.listdir(verify)) - {".tmp", f"{mod}.olean", "Submission.json"}
+                if extra:  # nothing else may be on the checker's search path
                     raise Fail("F9", f"unexpected files in the verification directory: {extra}")
                 verdict = run_checker(run, checker, prefix, verify, mod, target, policy)
                 res.claimed = verdict.get("claimed")
@@ -532,6 +582,8 @@ def grade(item_dir: Path, submission: Path, *, sandbox: bool = True, scan: bool 
                     raise Fail(verdict["code"], verdict["detail"])
 
                 if policy["checker"].get("kernel_replay", True):
+                    for name in os.listdir(held):
+                        copy_nofollow(held / name, verify / name)
                     rc, out, err = run.run([str(prefix / "bin" / "leanchecker"), "--fresh",
                                             "Submission"], verify, "the kernel replay")
                     if rc != 0:
@@ -590,7 +642,7 @@ def escape_tests() -> list[tuple[Path, dict]]:
     absolute path."""
     out = []
     for f in sorted((ROOT / "grader" / "tests").glob("*.lean")):
-        m = re.match(r"--\s*fab-test:(.*)", f.read_text().splitlines()[0])
+        m = re.match(r"--\s*fab-test:(.*)", f.read_bytes().split(b"\n", 1)[0].decode())
         if m:
             out.append((f, dict(kv.split("=", 1) for kv in m.group(1).split())))
     return out
@@ -632,7 +684,7 @@ def self_test(sandbox: bool = True) -> list[dict]:
     with tempfile.TemporaryDirectory(dir=WORK_PARENT, prefix="fab-esc-") as td:
         for f, spec in escape_tests():
             p = Path(td) / f.name
-            p.write_text(f.read_text().replace("{ROOT}", str(ROOT)))
+            p.write_bytes(f.read_bytes().replace(b"{ROOT}", str(ROOT).encode()))
             for mode, key in (("scan", "expect"), ("noscan", "noscan")):
                 want = spec.get(key, spec["expect"] if key == "noscan" else None)
                 if want is None:

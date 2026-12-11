@@ -1,9 +1,16 @@
 name = "fabcheck"
 version = "0.1.0"
-defaultTargets = ["fabcheck"]
+defaultTargets = ["fabcheck", "fabexport"]
 
-# The grader's trusted checker. It reads compiled oleans only; it never elaborates submission
-# syntax. Lean core's `Lean` meta API only.
+# The grader's trusted checker. It reads the exporter's data only: it never loads the
+# submission's object file and never elaborates submission syntax. Lean core's `Lean` meta API
+# only.
 [[lean_exe]]
 name = "fabcheck"
 root = "FabCheck"
+
+# The untrusted exporter: it reads the submission's object file, confined, and writes its
+# declarations out as data for the checker.
+[[lean_exe]]
+name = "fabexport"
+root = "Export"

@@ -30,7 +30,7 @@ should see only an item's `system.md`, `properties.md` and `spec/`, never `oracl
 ```
 items/             the items (below)
 grader/grade.py    the grader (Python orchestration)
-grader/checker/    the trusted checker (Lean; reads compiled oleans only)
+grader/checker/    the trusted checker and the exporter (Lean; the checker reads data only)
 grader/tests/      escape regression tests
 ```
 
@@ -95,21 +95,34 @@ The pipeline:
    reach), and writes only to that scratch directory. One CPU budget (`check_cpu_seconds`) covers
    the whole grading; the compile's memory is capped by `lean -M` (`check_mem_mb`). For a hard
    memory bound on every step, run the grader in a container with a memory limit.
-   After the compile, a second scratch directory with an unpredictable name is created for
-   verification. It holds only the pristine spec olean and the submission's own olean files,
-   copied as regular files (symlinks are refused). Nothing the compile wrote can reach the
-   verification search path.
-4. **Trusted checker** (`grader/checker/FabCheck.lean`). It reads compiled oleans only: the
-   pristine spec and the submission's module. It checks the submission's imports from its module
-   header (the spec module must be among them), requires exactly one of `Submission.solution` and `Submission.refutation`, adds
-   `fab_check : <Target>` (or `¬ <Target>`) `:= Submission.<answer>` through the kernel, and
-   collects the axioms `fab_check` depends on against the whitelist (`propext`,
-   `Classical.choice`, `Quot.sound`). No submission syntax is parsed at this step, so macros and
-   notations in the submission cannot change the statement being checked, and the answer's type
-   must be definitionally equal to the pinned statement.
-5. **Kernel replay.** `leanchecker --fresh Submission` re-checks every declaration of the
-   submission and of everything it imports, the pristine spec included.
-6. **Verdict.** The claimed verdict is compared with the oracle's.
+4. **Export, confined** (`grader/checker/Export.lean`, `fabexport`). The submission's object file
+   is whatever its compile-time code left there, and Lean's loader trusts the names, hashes and
+   flags in it. So it is never loaded by anything trusted. The submission's olean files are set
+   aside as regular files (symlinks are refused), and the exporter reads that copy, read-only,
+   inside the same sandbox as the compile and writes its declarations out as plain JSON, which is
+   untrusted data. The compile's scratch directory is then deleted. A second scratch directory
+   with an unpredictable name is created for verification, holding only the pristine spec olean
+   and the JSON. Nothing the compile wrote can reach the checker's search path.
+5. **Trusted checker** (`grader/checker/FabCheck.lean`, `fabcheck`). It reads that data only. It
+   rebuilds every name, level and expression with ordinary constructors; checks the submission's
+   imports component by component (the spec module must be among them, and a component such as `..`
+   or a path is refused, since Lean resolves module names to file paths); imports the pristine
+   environment (the spec and the allowed toolchain modules, each of which must resolve to a file of
+   the toolchain or the spec olean); refuses any declaration whose name that environment already
+   has, so nothing can stand in for `propext` or the spec's own constants; replays every declaration
+   through the kernel on top of it; requires exactly one of `Submission.solution` and
+   `Submission.refutation`; adds `fab_check : <Target>` (or `¬ <Target>`) `:= Submission.<answer>`
+   through the kernel; and walks the axioms `fab_check` rests on: one the submission declares is
+   never allowed, and any other must be on the whitelist (`propext`, `Classical.choice`,
+   `Quot.sound`). No submission syntax is parsed at this step, so macros and notations in the
+   submission cannot change the statement being checked, and the answer's type must be
+   definitionally equal to the pinned statement. The exporter and the checker's decoder are adapted
+   from the `lean_common` checker in PrimeIntellect-ai/prime-envs (Apache-2.0).
+6. **Kernel replay.** `leanchecker --fresh Submission` re-checks every declaration of the
+   compiled submission and of everything it imports, the pristine spec included. It is a second
+   look at the compiled file, not the boundary: the checker's replay of rebuilt declarations is.
+   The submission's olean files join the verification directory only now, after the checker.
+7. **Verdict.** The claimed verdict is compared with the oracle's.
 
 Failure codes (from the FormalAgentBench failure taxonomy):
 
@@ -124,7 +137,7 @@ Failure codes (from the FormalAgentBench failure taxonomy):
 | F12 | malformed: neither `solution` nor `refutation`, or both |
 | F13 | time or memory budget exhausted |
 
-With a sound kernel, a submission that passes steps 4 and 5 has the oracle's verdict, so F5 and F6
+With a sound kernel, a submission that passes step 5 has the oracle's verdict, so F5 and F6
 should never occur in Lean. They are kept so that grading reads the same for languages where
 verdicts come from model checkers.
 
